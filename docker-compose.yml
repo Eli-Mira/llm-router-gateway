@@ -1,0 +1,30 @@
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  gateway:
+    build: .
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      DATABASE_PATH: /data/gateway.db
+      # Example (replace with your own providers, keys via env refs):
+      # PROVIDERS_JSON: '[{"name":"primary","type":"openai","base_url":"https://api.openai.com/v1","api_key_env":"OPENAI_API_KEY","model_prefix":"openai/"},{"name":"fallback","type":"stub"}]'
+      PROVIDERS_JSON: ${PROVIDERS_JSON:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    ports:
+      - "8000:8000"
+    volumes:
+      - gateway-data:/data
+
+volumes:
+  gateway-data:
