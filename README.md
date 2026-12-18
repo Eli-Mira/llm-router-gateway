@@ -2,7 +2,7 @@
 
 OpenAI-compatible `/v1/chat/completions` in front of several upstreams, with the boring machinery a second provider forces on you: failover, a circuit breaker per provider, a cache that only fires when the answer is supposed to be deterministic, guardrails that scrub PII before it leaves the building, and a per-key token budget with a ledger behind it.
 
-![CI](https://img.shields.io/badge/CI-GitHub%20Actions-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
+[![CI](https://github.com/Eli-Mira/llm-router-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Eli-Mira/llm-router-gateway/actions/workflows/ci.yml) ![License](https://img.shields.io/badge/license-MIT-green) ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
 
 ## Why this exists
 
