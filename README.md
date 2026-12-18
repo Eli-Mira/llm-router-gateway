@@ -13,7 +13,7 @@ One upstream is a dependency you do not control. When it returns 429 at the wors
 - `POST /v1/chat/completions`, non-streaming and SSE streaming, request and response shapes following OpenAI's. Extra fields (`tools`, `response_format`, …) pass through to the upstream untouched.
 - Providers are an ordered chain. A generic OpenAI-compatible HTTP adapter handles any provider that speaks that API (configurable `base_url`, API key from an env var, optional model prefix that is stripped before dispatch), and a deterministic in-process stub provider covers tests, benchmarks and running the whole thing with no upstream keys at all.
 - Failover on 429, 5xx, timeouts and connection errors. A Redis-backed circuit breaker per provider (CLOSED → OPEN → HALF_OPEN) stops hammering a dead upstream; every request that succeeded on a later provider is marked `fallback_used` in the ledger. If the whole chain is down the answer is a structured 503.
-- Response cache in Redis for `temperature == 0` non-streaming requests only, keyed on model + messages + sampling parameters, TTL configurable. Streaming and warm requests are never cached.
+- Response cache in Redis for `temperature == 0` non-streaming requests only, keyed on the full outbound payload (transport-only fields excluded), TTL configurable. Streaming and warm requests are never cached.
 - Guardrails before dispatch: prompt-injection patterns get a structured 400; emails, phone numbers and secret-shaped strings in messages are replaced with `[REDACTED:…]` in the outbound copy. Only redaction counts are ever logged.
 - Bearer auth against SHA-256 key hashes (plaintext keys exist once, when `scripts/seed_key.py` prints them). Per-key daily token limit checked before dispatch and reconciled from upstream `usage` afterwards; optional per-key model allow-list.
 - SQLite usage ledger (stdlib `sqlite3`, WAL mode): one row per request with provider, model, token counts, latency, `fallback_used` and status code.
@@ -151,7 +151,7 @@ Configuration is entirely environment variables with validated defaults; `.env.e
 
 **Streaming failover stops at the first chunk.** Peek-then-commit covers a provider that fails immediately. After bytes have gone to the client there is nothing sensible to fail over to, so a mid-stream upstream failure produces an SSE error event and ends the stream.
 
-**Cache only where determinism is claimed.** `temperature == 0` and non-streaming, keyed on model, messages and sampling parameters. A cache hit is ledgered with provider `cache` and zero tokens, so repeats neither consume upstream budget nor hide from the audit trail.
+**Cache only where determinism is claimed.** `temperature == 0` and non-streaming, keyed on the full outbound payload minus transport-only fields. A cache hit is ledgered with provider `cache` and zero tokens, so repeats neither consume upstream budget nor hide from the audit trail.
 
 ### Limitations
 
@@ -159,7 +159,7 @@ Configuration is entirely environment variables with validated defaults; `.env.e
 - `GET /v1/models` returns the static `MODELS_CSV` list; it does not ask upstreams what they serve.
 - The ledger has no admin UI and no key-management API; keys are created with `scripts/seed_key.py` and revoked by editing/deleting rows.
 - Redis is a hard dependency for the breaker and cache in normal operation (`/healthz` reports degraded without it); `USE_FAKE_REDIS=true` is dev-only.
-- Tool-call transcripts and other exotic content parts pass through, but redaction only rewrites string content and `text` parts.
+- Redaction and injection scanning cover every forwarded string field (content, `name`, tool-call arguments, extra passthrough fields) except structural protocol tokens and opaque binary references; a text field hidden inside an unrecognised rich part outside those keys is not rewritten.
 
 ## Evaluation / benchmarks
 
@@ -170,6 +170,8 @@ make bench   # .venv/bin/python scripts/load_test.py
 ```
 
 Environment: WSL2 (Linux 6.18.58.1-microsoft-standard-WSL2 x86_64), Python 3.13.5, repository on the `/mnt/d` mount. "Proxy overhead (approx)" is the gateway mean minus a direct in-process stub call mean, computed by the script.
+
+The table below is one example run on that machine, not a guarantee: expect run-to-run variance (roughly ±10%, most of it in the overhead figure, which is a difference of two small numbers). Re-run `make bench` for current numbers.
 
 | Metric | Measured value |
 |---|---|

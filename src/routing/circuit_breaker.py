@@ -1,8 +1,8 @@
 """Redis-backed circuit breaker, one per provider.
 
 States: CLOSED -> OPEN (after ``failure_threshold`` consecutive
-failures) -> HALF_OPEN (after ``cooldown_seconds``, one trial) ->
-CLOSED on trial success, OPEN on trial failure.
+failures) -> HALF_OPEN (after ``cooldown_seconds``, exactly one
+claimed probe) -> CLOSED on probe success, OPEN on probe failure.
 
 Keys: ``cb:<provider>:state|failures|opened_at`` — always with TTL
 cooldown+60 so dead providers cannot pin keys forever.
@@ -43,6 +43,9 @@ class CircuitBreaker:
             f"cb:{provider}:opened_at",
         )
 
+    def _probe_key(self, provider: str) -> str:
+        return f"cb:{provider}:probe"
+
     async def get_state(self, provider: str) -> BreakerState:
         state_key, _, opened_key = self._keys(provider)
         raw = await self.redis.get(state_key)
@@ -58,13 +61,23 @@ class CircuitBreaker:
         return state
 
     async def allow(self, provider: str) -> bool:
-        return (await self.get_state(provider)) is not BreakerState.OPEN
+        state = await self.get_state(provider)
+        if state is BreakerState.OPEN:
+            return False
+        if state is BreakerState.HALF_OPEN:
+            # Exactly one concurrent half-open trial: the claim is a single
+            # atomic SET NX. Losers are treated as open until the outcome is
+            # recorded. The TTL keeps a crashed probe from wedging the breaker.
+            ttl = max(1, int(self.cooldown_seconds))
+            claimed = await self.redis.set(self._probe_key(provider), "1", nx=True, ex=ttl)
+            return bool(claimed)
+        return True
 
     async def record_success(self, provider: str) -> None:
         state_key, failures_key, opened_key = self._keys(provider)
         pipe = self.redis.pipeline()
         pipe.set(state_key, BreakerState.CLOSED)
-        pipe.delete(failures_key, opened_key)
+        pipe.delete(failures_key, opened_key, self._probe_key(provider))
         await pipe.execute()
 
     async def record_failure(self, provider: str) -> None:
@@ -88,4 +101,5 @@ class CircuitBreaker:
         pipe.set(opened_key, str(self.clock()))
         pipe.expire(state_key, ttl)
         pipe.expire(opened_key, ttl)
+        pipe.delete(self._probe_key(provider))
         await pipe.execute()

@@ -4,11 +4,17 @@ Ponytail: three compiled patterns, no ML NER. Catches the shapes that
 actually leak in prompts (emails, formatted phone numbers, key-shaped
 strings). It will miss a phone number written as words, or a secret with
 an unusual prefix — documented in the README limitations.
+
+Surface: every string the gateway forwards upstream — message content
+(string or ``text`` parts), ``name``, tool-call arguments and any extra
+passthrough field — except structural protocol tokens and opaque binary
+references (``_OPAQUE_KEYS``).
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from typing import Any
 
 _EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
@@ -29,6 +35,12 @@ _REPLACEMENTS = (
     (_PHONE, "[REDACTED:PHONE]"),
 )
 
+# Keys whose string values are protocol tokens or opaque references, not
+# user text: redacting them would corrupt routing or binary payloads.
+_OPAQUE_KEYS = frozenset(
+    {"role", "type", "id", "tool_call_id", "index", "object", "url", "image_url"}
+)
+
 
 def redact_text(text: str) -> tuple[str, dict[str, int]]:
     """Return (redacted_text, counts_per_kind). Never returns raw matches."""
@@ -45,37 +57,39 @@ def redact_text(text: str) -> tuple[str, dict[str, int]]:
     return out, counts
 
 
-def _redact_content(content: Any) -> tuple[Any, dict[str, int]]:
-    total: dict[str, int] = {"SECRET": 0, "EMAIL": 0, "PHONE": 0}
-
-    def add(c: dict[str, int]) -> None:
-        for k, v in c.items():
-            total[k] += v
-
-    if isinstance(content, str):
-        redacted, counts = redact_text(content)
-        add(counts)
-        return redacted, total
-    if isinstance(content, list):
-        new_parts: list[Any] = []
-        for part in content:
-            if isinstance(part, dict) and isinstance(part.get("text"), str):
-                text, counts = redact_text(part["text"])
-                add(counts)
-                new_parts.append({**part, "text": text})
-            else:
-                new_parts.append(part)
-        return new_parts, total
-    return content, total
+def iter_text_fields(value: Any) -> Iterator[str]:
+    """Yield every forwarded string that can carry user text."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from iter_text_fields(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if key not in _OPAQUE_KEYS:
+                yield from iter_text_fields(item)
 
 
-def redact_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Copy messages with content redacted. Input is not mutated."""
+def _redact_value(value: Any, counts: dict[str, int]) -> Any:
+    if isinstance(value, str):
+        redacted, found = redact_text(value)
+        for kind, n in found.items():
+            counts[kind] += n
+        return redacted
+    if isinstance(value, list):
+        return [_redact_value(item, counts) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: item if key in _OPAQUE_KEYS else _redact_value(item, counts)
+            for key, item in value.items()
+        }
+    return value
+
+
+def redact_messages(
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Copy messages with every text field redacted. Input is not mutated."""
     counts: dict[str, int] = {"SECRET": 0, "EMAIL": 0, "PHONE": 0}
-    out: list[dict[str, Any]] = []
-    for msg in messages:
-        new_content, c = _redact_content(msg.get("content"))
-        for k, v in c.items():
-            counts[k] += v
-        out.append({**msg, "content": new_content})
-    return out, counts
+    redacted: list[dict[str, Any]] = [_redact_value(msg, counts) for msg in messages]
+    return redacted, counts

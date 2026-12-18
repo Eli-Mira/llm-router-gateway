@@ -8,10 +8,11 @@ counts, provider, model and redaction counts (in logs) leave here.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -50,6 +51,45 @@ def _usage_of(response: dict[str, Any]) -> tuple[int, int]:
     if not isinstance(usage, dict):
         return 0, 0
     return int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+
+
+async def stream_with_ledger(
+    stream: AsyncIterator[bytes],
+    *,
+    breaker: CircuitBreaker,
+    provider_name: str,
+    fallback_used: bool,
+    record_ledger: Callable[..., Awaitable[None]],
+) -> AsyncIterator[bytes]:
+    """Relay an upstream SSE stream and always ledger how it ended.
+
+    Status convention: 200 complete, 502 upstream failed mid-stream,
+    499 client disconnected (nginx convention) — a cancelled stream is
+    never ledgered as a success. A mid-stream failure is also reported to
+    the breaker, guarded so it cannot mask the original error.
+    """
+    chunks: list[bytes] = []  # buffered to parse usage at the end
+    status = 200
+    try:
+        async for chunk in stream:
+            chunks.append(chunk)
+            yield chunk
+    except asyncio.CancelledError:
+        status = 499
+        raise
+    except ProviderError:
+        status = 502
+        try:
+            await breaker.record_failure(provider_name)
+        except Exception:  # noqa: BLE001 - never mask the stream error
+            log.exception("breaker failure not recorded after mid-stream error")
+        err = {"error": {"message": "upstream stream failed", "code": "upstream_error"}}
+        yield f"data: {json.dumps(err)}\n\n".encode()
+    finally:
+        prompt_tokens, completion_tokens = parse_sse_usage(chunks)
+        await record_ledger(
+            provider_name, prompt_tokens, completion_tokens, fallback_used, status
+        )
 
 
 def _make_redis(settings: Settings) -> Any:
@@ -106,6 +146,14 @@ def create_app(
         msg = first.get("msg", "invalid request") if isinstance(first, dict) else "invalid request"
         return openai_error(f"invalid request: {msg}", "invalid_request", 400)
 
+    @app.exception_handler(Exception)
+    async def _unhandled(_req: Request, exc: Exception) -> JSONResponse:
+        # Unexpected failures (Redis down, ledger error, ...) still answer in
+        # the OpenAI error envelope, with no internals. Starlette re-raises
+        # after sending this response so the server log keeps the traceback.
+        log.exception("unhandled error: %s", exc)
+        return openai_error("internal server error", "internal_error", 500, "server_error")
+
     @app.get("/healthz")
     async def healthz() -> JSONResponse:
         try:
@@ -159,6 +207,13 @@ def create_app(
             )
 
         payload = payload_in.to_payload()
+        if payload_in.stream:
+            # Ask upstream to report usage in the final SSE chunk; without it
+            # the ledger would silently record zero tokens for the stream.
+            payload["stream_options"] = {
+                **(payload.get("stream_options") or {}),
+                "include_usage": True,
+            }
         messages = payload_in.messages_as_dicts()
 
         # 3. Guardrails: injection block, then redact outbound payload --
@@ -183,16 +238,23 @@ def create_app(
             fallback_used: bool,
             status_code: int,
         ) -> None:
-            await ledger.record_usage(
-                key_id=record.id,
-                provider=provider,
-                model=payload_in.model,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                latency_ms=latency_ms(),
-                fallback_used=fallback_used,
-                status_code=status_code,
-            )
+            # Ledger policy: a ledger outage is logged, never allowed to
+            # discard an upstream response that already succeeded.
+            try:
+                await ledger.record_usage(
+                    key_id=record.id,
+                    provider=provider,
+                    model=payload_in.model,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    latency_ms=latency_ms(),
+                    fallback_used=fallback_used,
+                    status_code=status_code,
+                )
+            except Exception:  # noqa: BLE001 - see policy above
+                log.exception(
+                    "ledger write failed provider=%s status=%s", provider, status_code
+                )
 
         # 4. Cache (deterministic, non-streaming only) -------------------
         if not payload_in.stream:
@@ -230,23 +292,14 @@ def create_app(
                     "upstream_error",
                 )
 
-            async def _stream_with_ledger() -> Any:
-                chunks: list[bytes] = []  # buffered to parse usage at the end
-                status = 200
-                try:
-                    async for chunk in stream:
-                        chunks.append(chunk)
-                        yield chunk
-                except ProviderError:
-                    status = 502
-                    err = {"error": {"message": "upstream stream failed", "code": "upstream_error"}}
-                    yield f"data: {json.dumps(err)}\n\n".encode()
-                finally:
-                    pt, ct = parse_sse_usage(chunks)
-                    await record_ledger(provider_name, pt, ct, fallback_used, status)
-
             return StreamingResponse(
-                _stream_with_ledger(),
+                stream_with_ledger(
+                    stream,
+                    breaker=breaker,
+                    provider_name=provider_name,
+                    fallback_used=fallback_used,
+                    record_ledger=record_ledger,
+                ),
                 media_type="text/event-stream",
                 headers={
                     "X-Provider": provider_name,

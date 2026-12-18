@@ -38,11 +38,13 @@ def build_providers(settings: Settings) -> list[ProviderAdapter]:
     if not isinstance(raw, list) or not raw:
         raise ValueError("PROVIDERS_JSON must be a non-empty JSON array")
     providers: list[ProviderAdapter] = []
-    for entry in raw:
+    for index, entry in enumerate(raw):
         if not isinstance(entry, dict):
-            raise ValueError("each provider entry must be an object")
+            raise ValueError(f"provider #{index} must be an object")
         kind = entry.get("type", "openai")
-        name = str(entry.get("name") or kind)
+        name = entry.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"provider #{index} is missing required field 'name'")
         if kind == "stub":
             failure = entry.get("failure_status")
             providers.append(
@@ -53,6 +55,11 @@ def build_providers(settings: Settings) -> list[ProviderAdapter]:
                 )
             )
         elif kind == "openai":
+            base_url = entry.get("base_url")
+            if not isinstance(base_url, str) or not base_url.strip():
+                raise ValueError(
+                    f"provider {name!r} of type 'openai' is missing required field 'base_url'"
+                )
             api_key = str(entry.get("api_key") or "")
             env_name = entry.get("api_key_env")
             if env_name:
@@ -60,7 +67,7 @@ def build_providers(settings: Settings) -> list[ProviderAdapter]:
             providers.append(
                 OpenAICompatibleProvider(
                     name=name,
-                    base_url=str(entry["base_url"]),
+                    base_url=base_url.strip(),
                     api_key=api_key,
                     model_prefix=str(entry.get("model_prefix") or ""),
                     timeout_seconds=float(

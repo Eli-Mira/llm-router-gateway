@@ -59,3 +59,22 @@ async def test_response_cache_roundtrip(fake_redis):
     hot = {**payload, "temperature": 1.0}
     await cache.set(hot, {"response": {"id": "y"}, "provider": "p1"})
     assert await cache.get(hot) is None
+
+
+def test_cache_key_covers_all_response_shaping_fields():
+    base = {"model": "m", "temperature": 0, "messages": [{"role": "user", "content": "hi"}]}
+    variants = [
+        {"stop": ["\n"]},
+        {"n": 2},
+        {"logit_bias": {"50256": -100}},
+        {"user": "alice"},
+        {"some_future_field": {"nested": True}},
+    ]
+    keys = {cache_key(base)} | {cache_key({**base, **v}) for v in variants}
+    assert len(keys) == len(variants) + 1
+
+
+def test_cache_key_ignores_transport_only_fields():
+    base = {"model": "m", "temperature": 0, "messages": [{"role": "user", "content": "hi"}]}
+    assert cache_key({**base, "stream": False}) == cache_key(base)
+    assert cache_key({**base, "stream_options": {"include_usage": True}}) == cache_key(base)

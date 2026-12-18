@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from guardrails.redactor import iter_text_fields
+
 _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "ignore_instructions",
@@ -66,19 +68,8 @@ def check_text(text: str) -> None:
         raise InjectionBlocked(hit)
 
 
-def _message_texts(messages: list[dict[str, Any]]) -> list[str]:
-    texts: list[str] = []
-    for msg in messages:
-        content = msg.get("content")
-        if isinstance(content, str):
-            texts.append(content)
-        elif isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    texts.append(part["text"])
-    return texts
-
-
 def check_messages(messages: list[dict[str, Any]]) -> None:
-    for text in _message_texts(messages):
-        check_text(text)
+    """Scan every forwarded string field, not just content text."""
+    for msg in messages:
+        for text in iter_text_fields(msg):
+            check_text(text)

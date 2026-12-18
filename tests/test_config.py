@@ -1,6 +1,7 @@
 import json
 
 import httpx
+import pytest
 import respx
 from conftest import asgi_client, auth_headers, build_app, create_key
 
@@ -71,3 +72,19 @@ async def test_models_endpoint(tmp_path, ledger, fake_redis):
         unauth = await client.get("/v1/models")
     assert [m["id"] for m in resp.json()["data"]] == ["model-a", "model-b"]
     assert unauth.status_code == 401
+
+
+def test_build_providers_validates_required_fields(tmp_path):
+    def settings_for(entries):
+        return Settings(
+            _env_file=None,
+            database_path=str(tmp_path / "x.db"),
+            providers_json=json.dumps(entries),
+        )
+
+    with pytest.raises(ValueError, match="missing required field 'name'"):
+        build_providers(settings_for([{"type": "openai", "base_url": "https://x"}]))
+    with pytest.raises(ValueError, match="missing required field 'base_url'"):
+        build_providers(settings_for([{"name": "primary", "type": "openai"}]))
+    with pytest.raises(ValueError, match="unknown provider type"):
+        build_providers(settings_for([{"name": "p", "type": "wat"}]))

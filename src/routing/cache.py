@@ -1,8 +1,11 @@
 """Redis response cache for deterministic requests only.
 
 Eligible: ``temperature == 0`` and non-streaming. Key = SHA-256 of the
-canonical JSON of (model, messages, sampling params) — never the API
-key, never raw headers. Streaming responses are never cached.
+canonical JSON of the whole outbound payload minus transport-only
+fields (``stream``/``stream_options``) — never the API
+key, never raw headers. Anything forwarded upstream is assumed
+to shape the response, so unknown passthrough fields are hashed too.
+Streaming responses are never cached.
 """
 
 from __future__ import annotations
@@ -11,20 +14,9 @@ import hashlib
 import json
 from typing import Any
 
-_CACHEABLE_PARAMS = (
-    "model",
-    "messages",
-    "temperature",
-    "max_tokens",
-    "max_completion_tokens",
-    "top_p",
-    "presence_penalty",
-    "frequency_penalty",
-    "seed",
-    "tools",
-    "tool_choice",
-    "response_format",
-)
+# Transport-only fields: they change how the response is framed, not its
+# content. Everything else in the payload is response-shaping by default.
+_NON_SEMANTIC_PARAMS = frozenset({"stream", "stream_options"})
 
 
 def is_cacheable(payload: dict[str, Any]) -> bool:
@@ -32,7 +24,7 @@ def is_cacheable(payload: dict[str, Any]) -> bool:
 
 
 def cache_key(payload: dict[str, Any]) -> str:
-    canonical = {k: payload[k] for k in _CACHEABLE_PARAMS if k in payload}
+    canonical = {k: v for k, v in payload.items() if k not in _NON_SEMANTIC_PARAMS}
     blob = json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str)
     return "cache:chat:" + hashlib.sha256(blob.encode()).hexdigest()
 

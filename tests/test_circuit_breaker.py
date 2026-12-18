@@ -1,3 +1,5 @@
+import asyncio
+
 from routing.circuit_breaker import BreakerState, CircuitBreaker
 
 
@@ -48,3 +50,16 @@ async def test_providers_are_independent(fake_redis, clock):
     await breaker.record_failure("bad")
     assert await breaker.allow("bad") is False
     assert await breaker.allow("good") is True
+
+
+async def test_half_open_allows_only_one_concurrent_probe(fake_redis, clock):
+    breaker = make_breaker(fake_redis, clock, threshold=1, cooldown=30.0)
+    await breaker.record_failure("p1")
+    clock.advance(31)
+    results = await asyncio.gather(*(breaker.allow("p1") for _ in range(10)))
+    assert sum(results) == 1
+    # while the probe is outstanding everyone else is treated as open
+    assert await breaker.allow("p1") is False
+    # recording the probe outcome releases the claim
+    await breaker.record_success("p1")
+    assert await breaker.allow("p1") is True
